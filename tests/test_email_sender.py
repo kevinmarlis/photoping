@@ -3,6 +3,7 @@ Tests for email_sender.py
 
 Gmail SMTP is mocked throughout — these tests run without real credentials.
 """
+import io
 import smtplib
 from email.message import EmailMessage
 from unittest.mock import MagicMock, patch
@@ -200,6 +201,37 @@ def test_build_message__two_photos_have_divider_and_label(env_vars, fake_photo, 
     assert "cid:photo_1" in msg_str
     assert "On this day" in msg_str
     assert "border-top" in msg_str
+
+
+def test_build_message__attaches_resized_jpeg_for_any_input(env_vars, tmp_path):
+    from PIL import Image
+
+    src = tmp_path / "huge.png"
+    Image.new("RGB", (5000, 2500), "white").save(src)
+    msg = build_message("s@g.com", ["r@x.com"], [PhotoEntry(path=str(src))], "s")
+
+    images = [p for p in msg.walk() if p.get_content_maintype() == "image"]
+    assert len(images) == 1
+    assert images[0].get_content_type() == "image/jpeg"
+    assert images[0]["Content-ID"] == "<photo_0>"
+    assert images[0].get_filename() == "huge.jpg"
+    width, _ = Image.open(io.BytesIO(images[0].get_content())).size
+    assert width == 2048
+
+
+def test_build_message__escapes_html_in_metadata(env_vars, fake_photo):
+    entries = [PhotoEntry(path=fake_photo, location="Fish & Chips <Shop>")]
+    msg = build_message("s@g.com", ["r@x.com"], entries, "s")
+    html_body = msg.get_body(preferencelist=("html",)).get_content()
+    assert "Fish &amp; Chips &lt;Shop&gt;" in html_body
+    assert "<Shop>" not in html_body
+
+
+def test_send_photos__exits_on_network_error(env_vars, fake_photo, mocker):
+    mocker.patch("smtplib.SMTP_SSL", side_effect=OSError("nodename nor servname provided"))
+    with pytest.raises(SystemExit) as exc_info:
+        send_photos([PhotoEntry(path=fake_photo)], subject="t")
+    assert exc_info.value.code == 1
 
 
 def test_build_message__exits_when_photo_path_missing(env_vars):

@@ -14,7 +14,7 @@ Usage (standalone):
 """
 
 import argparse
-import mimetypes
+import html
 import os
 import pathlib
 import smtplib
@@ -26,6 +26,8 @@ from email.utils import formataddr
 from typing import List, Optional
 
 from dotenv import load_dotenv
+
+import image_prep
 
 load_dotenv()
 
@@ -80,7 +82,7 @@ def _format_date(date_str: Optional[str]) -> Optional[str]:
 
 def _caption_html(entry: PhotoEntry) -> str:
     """Return the HTML caption paragraph for a photo entry, or empty string."""
-    parts = [p for p in [_format_date(entry.date), entry.location] if p]
+    parts = [html.escape(p) for p in [_format_date(entry.date), entry.location] if p]
     if not parts:
         return ""
     return (
@@ -95,7 +97,7 @@ def _label_html(label: str) -> str:
     return (
         '<p style="margin: 0 0 16px; font-size: 11px; font-weight: 600; '
         'text-transform: uppercase; letter-spacing: 0.08em; color: #bbb; text-align: center;">'
-        + label
+        + html.escape(label)
         + "</p>"
     )
 
@@ -118,7 +120,7 @@ def _intro_html(entries: List[PhotoEntry]) -> str:
     )
     return (
         f'<p style="color: #666; font-size: 14px; line-height: 1.6; '
-        f'margin: 0 0 16px; text-align: center;">{body}{tail}.</p>'
+        f'margin: 0 0 16px; text-align: center;">{html.escape(body + tail)}.</p>'
     )
 
 
@@ -173,7 +175,7 @@ def build_message(
         block += (
             f'<img src="cid:{cid}" '
             f'style="max-width: 100%; border-radius: 8px; display: block;" '
-            f'alt="{pathlib.Path(entry.path).name}">'
+            f'alt="{html.escape(pathlib.Path(entry.path).stem, quote=True)}">'
         )
         block += _caption_html(entry)
         photo_blocks.append(block)
@@ -192,15 +194,19 @@ def build_message(
         subtype="html",
     )
 
-    # Attach each image as a related part linked to its CID
+    # Attach each image (resized, re-encoded as JPEG) as a related part linked
+    # to its CID. Content-ID values must be wrapped in angle brackets (RFC 2392).
     html_part = msg.get_payload(1)  # index 1 is the HTML alternative
     for i, entry in enumerate(entries):
-        cid = f"photo_{i}"
-        mime_type, _ = mimetypes.guess_type(entry.path)
-        maintype, subtype = (mime_type or "application/octet-stream").split("/", 1)
-        with open(entry.path, "rb") as f:
-            image_data = f.read()
-        html_part.add_related(image_data, maintype=maintype, subtype=subtype, cid=cid)
+        image_data = image_prep.prepare_for_email(entry.path)
+        html_part.add_related(
+            image_data,
+            maintype="image",
+            subtype="jpeg",
+            cid=f"<photo_{i}>",
+            filename=f"{pathlib.Path(entry.path).stem}.jpg",
+            disposition="inline",
+        )
 
     return msg
 
@@ -237,7 +243,8 @@ def send_photos(entries: List[PhotoEntry], subject: str = "A photo for you") -> 
             file=sys.stderr,
         )
         sys.exit(1)
-    except smtplib.SMTPException as e:
+    except (smtplib.SMTPException, OSError) as e:
+        # OSError covers DNS/connection failures, e.g. right after waking from sleep.
         print(f"Error: Failed to send email: {e}", file=sys.stderr)
         sys.exit(1)
 

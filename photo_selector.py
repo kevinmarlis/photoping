@@ -15,6 +15,7 @@ Usage:
 """
 
 import argparse
+import calendar
 import os
 import pickle
 import pathlib
@@ -27,9 +28,7 @@ from typing import Optional
 import osxphotos
 
 CACHE_FILE = pathlib.Path(__file__).parent / ".photos_cache.pkl"
-CACHE_VERSION = 3  # increment when PhotoRecord fields change
-MAX_PHOTO_SIZE_MB = 20
-MAX_PHOTO_SIZE_BYTES = MAX_PHOTO_SIZE_MB * 1024 * 1024
+CACHE_VERSION = 4  # increment when PhotoRecord fields or their meaning change
 
 
 @dataclass
@@ -80,14 +79,17 @@ def _build_and_save_cache(db: osxphotos.PhotosDB) -> dict:
     """Extract photo records from the library, save to disk, and return the cache dict."""
     print("Building photo cache (this runs once, then stays fast)...")
     photos = []
-    for p in db.photos():
-        if p.path is None:
+    for p in db.photos(movies=False):
+        if p.path is None:  # not downloaded locally (iCloud "Optimize Mac Storage")
             continue
-        if p.screenshot or p.screen_recording:
+        if p.screenshot or p.screen_recording or p.hidden:
             continue
 
+        # Prefer the edited render so crops/rotations/adjustments are respected.
+        path = p.path_edited or p.path
+
         try:
-            size_bytes = os.path.getsize(p.path)
+            size_bytes = os.path.getsize(path)
         except OSError:
             size_bytes = None
 
@@ -100,7 +102,7 @@ def _build_and_save_cache(db: osxphotos.PhotosDB) -> dict:
 
         photos.append(
             PhotoRecord(
-                path=p.path,
+                path=path,
                 original_filename=p.original_filename,
                 date=p.date.strftime("%Y-%m-%d") if p.date else None,
                 persons=p.persons or [],
@@ -116,8 +118,12 @@ def _build_and_save_cache(db: osxphotos.PhotosDB) -> dict:
         "db_mtime": _db_mtime(db.library_path),
         "photos": photos,
     }
-    with open(CACHE_FILE, "wb") as f:
+    # Write atomically: a run interrupted by sleep or a kill mustn't leave a
+    # truncated cache behind.
+    tmp = CACHE_FILE.with_suffix(".tmp")
+    with open(tmp, "wb") as f:
         pickle.dump(cache, f)
+    tmp.replace(CACHE_FILE)
     print(f"Cached {len(photos)} local photos.")
     return cache
 
@@ -137,9 +143,14 @@ def get_photos(force_refresh: bool = False) -> list:
         db = osxphotos.PhotosDB()
     except Exception as e:
         print(f"Error: Could not open Photos library: {e}", file=sys.stderr)
+        if sys.stdin.isatty():
+            who = "this terminal app"
+        else:  # launchd: TCC checks the interpreter binary itself
+            who = f"the Python interpreter at {os.path.realpath(sys.executable)}"
         print(
-            "Make sure this terminal has Full Disk Access enabled in\n"
-            "System Settings → Privacy & Security → Full Disk Access.",
+            f"Make sure {who} has Full Disk Access enabled in\n"
+            "System Settings → Privacy & Security → Full Disk Access.\n"
+            "For scheduled runs, see: python setup_schedule.py install",
             file=sys.stderr,
         )
         sys.exit(1)
@@ -170,6 +181,25 @@ def list_persons(photos: list) -> None:
         print(f"{name:<40} {count:>6}")
 
 
+def resolve_person(photos: list, person: str) -> Optional[str]:
+    """
+    Return the library's canonical spelling of `person` (case-insensitive match),
+    or None if nobody by that name is tagged. Prints suggestions on a miss.
+    """
+    known: dict = {}
+    for p in photos:
+        for name in p.persons:
+            known.setdefault(name.lower(), name)
+
+    canonical = known.get(person.lower())
+    if canonical is None:
+        print(f"Error: No person named '{person}' found in the library.", file=sys.stderr)
+        close = sorted(n for n in known.values() if person.lower() in n.lower())
+        if close:
+            print(f"Did you mean one of: {', '.join(close)}?", file=sys.stderr)
+    return canonical
+
+
 def select_photo(photos: list, person: Optional[str] = None) -> Optional[PhotoRecord]:
     """
     Select a random photo from the cached photo list.
@@ -182,23 +212,9 @@ def select_photo(photos: list, person: Optional[str] = None) -> Optional[PhotoRe
         A PhotoRecord, or None if no eligible photos were found.
     """
     if person:
-        # Build a case-insensitive name index from available photos
-        known: dict = {}
-        for p in photos:
-            for name in p.persons:
-                known.setdefault(name.lower(), name)
-
-        canonical = known.get(person.lower())
+        canonical = resolve_person(photos, person)
         if canonical is None:
-            print(
-                f"Error: No person named '{person}' found in the library.",
-                file=sys.stderr,
-            )
-            close = [n for n in known.values() if person.lower() in n.lower()]
-            if close:
-                print(f"Did you mean one of: {', '.join(close)}?", file=sys.stderr)
             return None
-
         pool = [p for p in photos if canonical in p.persons]
         label = f"'{canonical}'"
     else:
@@ -209,84 +225,67 @@ def select_photo(photos: list, person: Optional[str] = None) -> Optional[PhotoRe
         print(f"No locally available photos found for {label}.", file=sys.stderr)
         return None
 
-    # Filter out photos over the size cap (skip check if size is unknown)
-    sized_pool = [
-        p for p in pool if p.size_bytes is None or p.size_bytes <= MAX_PHOTO_SIZE_BYTES
-    ]
-    if not sized_pool:
-        print(
-            f"All photos for {label} exceed the {MAX_PHOTO_SIZE_MB} MB size cap.",
-            file=sys.stderr,
-        )
-        return None
-    if len(sized_pool) < len(pool):
-        print(
-            f"Skipped {len(pool) - len(sized_pool)} photo(s) over {MAX_PHOTO_SIZE_MB} MB."
-        )
-
-    chosen = random.choice(sized_pool)
-    print(f"Selected 1 of {len(sized_pool)} eligible photos from {label}.")
+    chosen = random.choice(pool)
+    print(f"Selected 1 of {len(pool)} eligible photos from {label}.")
     return chosen
 
 
+def _matches_on_this_day(photo_date: date_type, today: date_type) -> bool:
+    if photo_date.year >= today.year:
+        return False
+    if (photo_date.month, photo_date.day) == (today.month, today.day):
+        return True
+    # Leap-day photos would otherwise only surface once every four years:
+    # show them on Feb 28 in non-leap years.
+    return (
+        (photo_date.month, photo_date.day) == (2, 29)
+        and (today.month, today.day) == (2, 28)
+        and not calendar.isleap(today.year)
+    )
+
+
 def select_on_this_day(
-    photos: list, person: Optional[str] = None
+    photos: list,
+    person: Optional[str] = None,
+    exclude: Optional[PhotoRecord] = None,
 ) -> Optional[PhotoRecord]:
     """
     Select a random photo taken on today's month and day in a previous year.
 
     Args:
         photos: Full list of PhotoRecord objects.
-        person: Person name to filter by, or None to draw from the entire library.
+        person: Only consider photos of this person. If the person isn't found
+            in the library, returns None (never falls back to other people).
+            When None, photos with any tagged person are preferred.
+        exclude: A photo to leave out (e.g. the one already chosen at random).
 
     Returns:
         A PhotoRecord, or None if no matching photos exist.
     """
     today = date_type.today()
 
+    if person:
+        canonical = resolve_person(photos, person)
+        if canonical is None:
+            return None
+        photos = [p for p in photos if canonical in p.persons]
+
     candidates = []
     for p in photos:
-        if not p.date:
+        if not p.date or p is exclude:
             continue
         try:
             d = datetime.strptime(p.date, "%Y-%m-%d").date()
         except ValueError:
             continue
-        if d.month == today.month and d.day == today.day and d.year < today.year:
+        if _matches_on_this_day(d, today):
             candidates.append(p)
 
-    if not candidates:
-        return None
-
-    # When no specific person is requested, prefer photos that have at least one
-    # tagged person — fall back to untagged only if nothing else is available.
     if not person:
-        with_persons = [p for p in candidates if p.persons]
-        if with_persons:
-            candidates = with_persons
+        # Prefer photos of people; fall back to untagged only if that's all there is.
+        candidates = [p for p in candidates if p.persons] or candidates
 
-    # Apply person filter (silent — person already validated by select_photo)
-    if person:
-        known: dict = {}
-        for p in candidates:
-            for name in p.persons:
-                known.setdefault(name.lower(), name)
-        canonical = known.get(person.lower())
-        if canonical:
-            candidates = [p for p in candidates if canonical in p.persons]
-        if not candidates:
-            return None
-
-    # Apply size filter
-    sized = [
-        p
-        for p in candidates
-        if p.size_bytes is None or p.size_bytes <= MAX_PHOTO_SIZE_BYTES
-    ]
-    if not sized:
-        return None
-
-    return random.choice(sized)
+    return random.choice(candidates) if candidates else None
 
 
 def print_photo_info(photo: PhotoRecord) -> None:

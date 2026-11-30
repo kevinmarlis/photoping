@@ -7,7 +7,7 @@ import os
 import pathlib
 import pickle
 import sys
-from datetime import datetime
+from datetime import date, datetime
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -15,7 +15,6 @@ import pytest
 import photo_selector
 from photo_selector import (
     CACHE_VERSION,
-    MAX_PHOTO_SIZE_BYTES,
     PhotoRecord,
     _db_mtime,
     _load_cache,
@@ -121,6 +120,43 @@ def test__build_and_save_cache__builds_correctly(monkeypatch, tmp_path, mock_db)
     assert rec.persons == ["Alice Smith"]
     assert rec.size_bytes == 5_000_000
     assert cache_path.exists()
+
+
+def test__build_and_save_cache__excludes_movies(monkeypatch, tmp_path, mock_db):
+    monkeypatch.setattr(photo_selector, "CACHE_FILE", tmp_path / "cache.pkl")
+    monkeypatch.setattr(photo_selector, "_db_mtime", lambda p: 0.0)
+    monkeypatch.setattr("os.path.getsize", lambda p: 1)
+
+    photo_selector._build_and_save_cache(mock_db)
+    mock_db.photos.assert_called_once_with(movies=False)
+
+
+def test__build_and_save_cache__prefers_edited_version(monkeypatch, tmp_path, mock_db):
+    mock_db.photos.return_value[0].path_edited = "/fake/renders/photo1_edited.jpeg"
+    monkeypatch.setattr(photo_selector, "CACHE_FILE", tmp_path / "cache.pkl")
+    monkeypatch.setattr(photo_selector, "_db_mtime", lambda p: 0.0)
+    monkeypatch.setattr("os.path.getsize", lambda p: 1)
+
+    cache = photo_selector._build_and_save_cache(mock_db)
+    assert cache["photos"][0].path == "/fake/renders/photo1_edited.jpeg"
+
+
+def test__build_and_save_cache__skips_hidden(monkeypatch, tmp_path, mock_db):
+    mock_db.photos.return_value[0].hidden = True
+    monkeypatch.setattr(photo_selector, "CACHE_FILE", tmp_path / "cache.pkl")
+    monkeypatch.setattr(photo_selector, "_db_mtime", lambda p: 0.0)
+    monkeypatch.setattr("os.path.getsize", lambda p: 1)
+
+    assert photo_selector._build_and_save_cache(mock_db)["photos"] == []
+
+
+def test__build_and_save_cache__leaves_no_temp_file(monkeypatch, tmp_path, mock_db):
+    monkeypatch.setattr(photo_selector, "CACHE_FILE", tmp_path / "cache.pkl")
+    monkeypatch.setattr(photo_selector, "_db_mtime", lambda p: 0.0)
+    monkeypatch.setattr("os.path.getsize", lambda p: 1)
+
+    photo_selector._build_and_save_cache(mock_db)
+    assert [p.name for p in tmp_path.iterdir()] == ["cache.pkl"]
 
 
 def test__build_and_save_cache__skips_missing_path(monkeypatch, tmp_path, mock_db):
@@ -249,27 +285,14 @@ def test_select_photo__suggests_close_match_in_stderr(photo_a, capsys):
     assert "Alice Smith" in captured.err
 
 
-def test_select_photo__excludes_oversized(photo_oversized):
-    result = select_photo([photo_oversized])
-    assert result is None
-
-
-def test_select_photo__allows_unknown_size(photo_no_date):
-    # photo_no_date has no persons and size_bytes set; override size to None
-    photo_no_date.size_bytes = None
-    result = select_photo([photo_no_date])
-    assert result is photo_no_date
+def test_select_photo__includes_large_photos(photo_a):
+    # No size cap any more — large photos are resized at send time.
+    photo_a.size_bytes = 80 * 1024 * 1024
+    assert select_photo([photo_a]) is photo_a
 
 
 def test_select_photo__returns_none_for_empty_library():
     assert select_photo([]) is None
-
-
-def test_select_photo__never_picks_oversized_from_mixed_pool(photo_a, photo_oversized):
-    # With 100 iterations, the oversized photo must never be selected
-    results = [select_photo([photo_a, photo_oversized]) for _ in range(100)]
-    assert photo_oversized not in results
-    assert photo_a in results
 
 
 # ---------------------------------------------------------------------------
@@ -333,26 +356,65 @@ def test_select_on_this_day__filters_by_person(
     assert result is photo_on_this_day
 
 
-def test_select_on_this_day__falls_through_when_person_absent_from_candidates(
+def test_select_on_this_day__person_filter_is_case_insensitive(
     fixed_today, photo_on_this_day
 ):
-    # When the person has no on-this-day photos, the function doesn't filter
-    # (person was already validated upstream by select_photo). It returns a
-    # random on-this-day photo rather than None.
-    result = select_on_this_day([photo_on_this_day], person="Bob Jones")
-    assert result is photo_on_this_day
+    assert select_on_this_day([photo_on_this_day], person="alice smith") is photo_on_this_day
 
 
-def test_select_on_this_day__respects_size_cap(fixed_today):
-    big = PhotoRecord(
-        path="/p/big.jpg",
-        original_filename="big.jpg",
-        date="2018-02-20",
-        persons=[],
-        size_bytes=25 * 1024 * 1024,  # over cap
-        location=None,
+def test_select_on_this_day__returns_none_when_person_has_no_photo_that_day(
+    fixed_today, photo_a, photo_on_this_day
+):
+    # Bob is in the library (photo_a, 2019-02-20 — also on this day!), so take
+    # him out of that one: the only on-this-day photo left is of Alice.
+    photo_a.date = "2019-07-01"
+    result = select_on_this_day([photo_a, photo_on_this_day], person="Bob Jones")
+    assert result is None
+
+
+def test_select_on_this_day__never_returns_other_people_for_a_person(
+    fixed_today, photo_on_this_day, photo_on_this_day_untagged
+):
+    # Regression: previously, when the person had no on-this-day photos, the
+    # filter was skipped and any photo from that date could be returned.
+    other = PhotoRecord(
+        path="/p/carol.jpg", original_filename="carol.jpg", date="2019-03-01",
+        persons=["Carol"],
     )
-    assert select_on_this_day([big]) is None
+    library = [photo_on_this_day, photo_on_this_day_untagged, other]
+    assert all(select_on_this_day(library, person="Carol") is None for _ in range(20))
+
+
+def test_select_on_this_day__returns_none_for_unknown_person(fixed_today, photo_on_this_day):
+    assert select_on_this_day([photo_on_this_day], person="Zzz Unknown") is None
+
+
+def test_select_on_this_day__honours_exclude(fixed_today, photo_on_this_day):
+    assert select_on_this_day([photo_on_this_day], exclude=photo_on_this_day) is None
+
+
+def test_select_on_this_day__includes_large_photos(fixed_today, photo_on_this_day):
+    photo_on_this_day.size_bytes = 80 * 1024 * 1024
+    assert select_on_this_day([photo_on_this_day]) is photo_on_this_day
+
+
+@pytest.mark.parametrize(
+    "today, expected",
+    [
+        (date(2026, 2, 28), True),   # non-leap year: Feb 29 photos show on Feb 28
+        (date(2028, 2, 28), False),  # leap year: they wait for Feb 29
+        (date(2028, 2, 29), True),
+        (date(2026, 3, 1), False),
+    ],
+)
+def test_select_on_this_day__leap_day_photos(monkeypatch, today, expected):
+    mock_date_type = MagicMock()
+    mock_date_type.today.return_value = today
+    monkeypatch.setattr("photo_selector.date_type", mock_date_type)
+    leap = PhotoRecord(
+        path="/p/leap.jpg", original_filename="leap.jpg", date="2020-02-29", persons=["A"]
+    )
+    assert (select_on_this_day([leap]) is leap) == expected
 
 
 def test_select_on_this_day__skips_no_date(fixed_today, photo_no_date):

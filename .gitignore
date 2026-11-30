@@ -1,7 +1,9 @@
 .env
 .venv
 .photos_cache.pkl
-uv.lock
 __pycache__/
 .pytest_cache/
 *.pyc
+photoping.log
+.photoping_state.json
+*.tmp

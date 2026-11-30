@@ -2,9 +2,11 @@
 name = "photoping"
 version = "0.1.0"
 description = "Send random photos from Mac Photos library via email"
-requires-python = ">=3.12"
+requires-python = ">=3.13"
 dependencies = [
     "osxphotos",
+    "pillow>=13.0.0",
+    "pillow-heif>=1.9.0",
     "python-dotenv>=1.0.0",
 ]
 

@@ -5,6 +5,7 @@ from datetime import date, datetime
 from unittest.mock import MagicMock
 
 import pytest
+from PIL import Image
 
 from photo_selector import PhotoRecord
 
@@ -41,19 +42,6 @@ def photo_b():
         persons=[],
         title=None,
         size_bytes=8 * 1024 * 1024,
-        location=None,
-    )
-
-
-@pytest.fixture
-def photo_oversized():
-    """Photo that exceeds the 20 MB size cap."""
-    return PhotoRecord(
-        path="/photos/library/2021/raw.jpg",
-        original_filename="raw.jpg",
-        date="2021-03-10",
-        persons=["Alice Smith"],
-        size_bytes=25 * 1024 * 1024,
         location=None,
     )
 
@@ -98,9 +86,9 @@ def photo_on_this_day_untagged():
 
 
 @pytest.fixture
-def sample_library(photo_a, photo_b, photo_oversized, photo_no_date):
-    """Mixed library of four PhotoRecord objects."""
-    return [photo_a, photo_b, photo_oversized, photo_no_date]
+def sample_library(photo_a, photo_b, photo_no_date):
+    """Mixed library of three PhotoRecord objects."""
+    return [photo_a, photo_b, photo_no_date]
 
 
 # ---------------------------------------------------------------------------
@@ -131,21 +119,21 @@ def env_vars(monkeypatch):
     monkeypatch.setenv("SENDER_NAME", "Test Sender")
 
 
+def _write_jpeg(path, size=(64, 48)):
+    Image.new("RGB", size, (200, 120, 40)).save(path, "JPEG")
+    return str(path)
+
+
 @pytest.fixture
 def fake_photo(tmp_path):
-    """Write a minimal JPEG to tmp_path and return the path string."""
-    p = tmp_path / "test.jpg"
-    # Minimal JPEG header so mimetypes.guess_type returns image/jpeg
-    p.write_bytes(b"\xff\xd8\xff\xe0" + b"\x00" * 100)
-    return str(p)
+    """Write a small real JPEG to tmp_path and return the path string."""
+    return _write_jpeg(tmp_path / "test.jpg")
 
 
 @pytest.fixture
 def fake_photo2(tmp_path):
-    """A second minimal JPEG for multi-photo email tests."""
-    p = tmp_path / "test2.jpg"
-    p.write_bytes(b"\xff\xd8\xff\xe0" + b"\x00" * 100)
-    return str(p)
+    """A second small JPEG for multi-photo email tests."""
+    return _write_jpeg(tmp_path / "test2.jpg")
 
 
 # ---------------------------------------------------------------------------
@@ -158,6 +146,8 @@ def mock_photo_info():
     """A mock osxphotos PhotoInfo-like object."""
     p = MagicMock()
     p.path = "/fake/Photos Library.photoslibrary/originals/photo1.jpg"
+    p.path_edited = None
+    p.hidden = False
     p.original_filename = "photo1.jpg"
     p.date = datetime(2019, 3, 15, 12, 0, 0)
     p.persons = ["Alice Smith"]
